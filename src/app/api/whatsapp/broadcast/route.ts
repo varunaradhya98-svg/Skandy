@@ -61,6 +61,14 @@ interface NewRecipient {
   messageParams?: SendTimeParams
 }
 
+/**
+ * Most recipients one call may carry. The broadcast wizard sends batches
+ * of 10 (see SEND_BATCH_SIZE in hooks/use-broadcast-sending), so this
+ * leaves ample headroom while keeping each call well inside the platform
+ * timeout.
+ */
+const MAX_RECIPIENTS_PER_REQUEST = 50
+
 export async function POST(request: Request) {
   try {
     // Requires the 'agent' role — `canSendMessages` in lib/auth/roles is
@@ -111,6 +119,22 @@ export async function POST(request: Request) {
         {
           error:
             t('broadcast.recipientsRequired'),
+        },
+        { status: 400 }
+      )
+    }
+
+    // Bound the work one call can do. The rate limit counts calls, not
+    // recipients, so without this a single request could carry thousands
+    // of sends — slipping past the limit and running long enough to hit
+    // the platform timeout part-way, after some messages went out but
+    // before any result came back (a retry would then double-send).
+    if (recipients.length > MAX_RECIPIENTS_PER_REQUEST) {
+      return NextResponse.json(
+        {
+          error: t('broadcast.tooManyRecipients', {
+            max: MAX_RECIPIENTS_PER_REQUEST,
+          }),
         },
         { status: 400 }
       )

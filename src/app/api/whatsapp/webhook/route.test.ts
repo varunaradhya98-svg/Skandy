@@ -43,6 +43,8 @@ const h = vi.hoisted(() => ({
     broadcastRecipient: null as { id: string; status: string } | null,
     /** Patches applied to that broadcast_recipients row. */
     recipientUpdates: [] as Record<string, unknown>[],
+    /** phone_number_ids whose stored token fails to decrypt. */
+    undecryptablePhoneIds: [] as string[],
   },
 }))
 
@@ -69,7 +71,11 @@ vi.mock('@supabase/supabase-js', () => ({
                     {
                       account_id: 'acc-1',
                       user_id: 'user-1',
-                      access_token: 'enc',
+                      access_token: h.state.undecryptablePhoneIds.includes(
+                        value as string,
+                      )
+                        ? 'corrupt'
+                        : 'enc',
                       mirror_inbound_media: h.state.mirrorInboundMedia,
                     },
                   ],
@@ -235,7 +241,10 @@ vi.mock('@supabase/supabase-js', () => ({
 }))
 
 vi.mock('@/lib/whatsapp/encryption', () => ({
-  decrypt: () => 'plain-token',
+  decrypt: (v: string) => {
+    if (v === 'corrupt') throw new Error('Unsupported state or unable to authenticate data')
+    return 'plain-token'
+  },
   encrypt: (v: string) => v,
   isLegacyFormat: () => false,
 }))
@@ -381,6 +390,7 @@ beforeEach(() => {
   h.state.whatsappConfigLookups = []
   h.state.broadcastRecipient = null
   h.state.recipientUpdates = []
+  h.state.undecryptablePhoneIds = []
   mockFindExistingContact.mockResolvedValue({
     id: 'contact-1',
     name: 'Ada',
@@ -1227,5 +1237,99 @@ describe('inbound webhook: first_inbound_message fires once', () => {
     h.state.messageUpsertResult = []
     await runWebhook()
     expect(h.state.firstInboundClaims).toBe(0)
+  })
+})
+
+/** A delivery carrying several messaging changes, as Meta batches them. */
+async function runBatchWebhook(
+  changes: { phoneNumberId: string; messages: Record<string, unknown>[] }[],
+) {
+  const body = {
+    entry: [
+      {
+        changes: changes.map(({ phoneNumberId, messages }) => ({
+          field: 'messages',
+          value: {
+            metadata: { phone_number_id: phoneNumberId },
+            contacts: LEGACY_CONTACTS,
+            messages,
+          },
+        })),
+      },
+    ],
+  }
+  const res = await POST(signedPost(JSON.stringify(body)))
+  for (const cb of h.state.afterCallbacks) await cb()
+  return res
+}
+
+const SECOND_MESSAGE = { ...TEXT_MESSAGE, id: 'wamid.TEST2', text: { body: 'again' } }
+
+describe('inbound webhook: batch persisted before fan-out', () => {
+  it('inserts every message in the delivery before any fan-out runs', async () => {
+    const insertsSeenByFlows: number[] = []
+    h.dispatchInboundToFlows.mockImplementation(async () => {
+      insertsSeenByFlows.push(h.state.upsertCalls.length)
+      return { consumed: false }
+    })
+
+    await runBatchWebhook([
+      { phoneNumberId: 'pn-1', messages: [TEXT_MESSAGE, SECOND_MESSAGE] },
+    ])
+
+    // Both rows were already written when the first fan-out started, so a
+    // slow fan-out that eats the time budget can no longer cost a message.
+    expect(insertsSeenByFlows).toEqual([2, 2])
+    // Fan-out still runs once per message, in arrival order.
+    expect(h.dispatchInboundToFlows.mock.calls.map((c) => c[0].message.meta_message_id)).toEqual([
+      'wamid.TEST1',
+      'wamid.TEST2',
+    ])
+  })
+
+  it('a message that fails to ingest does not drop the next one', async () => {
+    mockFindExistingContact.mockRejectedValueOnce(new Error('connection reset'))
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    await runBatchWebhook([
+      { phoneNumberId: 'pn-1', messages: [TEXT_MESSAGE, SECOND_MESSAGE] },
+    ])
+
+    expect(h.state.upsertCalls.map((c) => c.row.message_id)).toEqual(['wamid.TEST2'])
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledTimes(1)
+    errors.mockRestore()
+  })
+
+  it("one message's failing fan-out does not skip the next message's", async () => {
+    h.dispatchInboundToFlows.mockRejectedValueOnce(new Error('boom'))
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    await runBatchWebhook([
+      { phoneNumberId: 'pn-1', messages: [TEXT_MESSAGE, SECOND_MESSAGE] },
+    ])
+
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledTimes(2)
+    // message.received only for the message whose fan-out completed.
+    const received = h.dispatchWebhookEvent.mock.calls.filter((c) => c[2] === 'message.received')
+    expect(received.map((c) => c[3].whatsapp_message_id)).toEqual(['wamid.TEST2'])
+    errors.mockRestore()
+  })
+
+  it("an undecryptable token on one number does not drop another number's messages", async () => {
+    h.state.undecryptablePhoneIds = ['pn-broken']
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    await runBatchWebhook([
+      { phoneNumberId: 'pn-broken', messages: [TEXT_MESSAGE] },
+      { phoneNumberId: 'pn-1', messages: [SECOND_MESSAGE] },
+    ])
+
+    expect(h.state.upsertCalls.map((c) => c.row.message_id)).toEqual(['wamid.TEST2'])
+    expect(errors).toHaveBeenCalledWith(
+      '[webhook] failed to process webhook change:',
+      'messages',
+      expect.any(Error),
+    )
+    errors.mockRestore()
   })
 })
