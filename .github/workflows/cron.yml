@@ -1,0 +1,47 @@
+name: Scheduled jobs
+
+# Drains automation Wait steps and times out abandoned Flow runs on a
+# deployed instance. Vercel's built-in cron can't send the
+# `x-cron-secret` header these endpoints require (and runs only daily
+# on the Hobby plan), so GitHub Actions pings them instead.
+#
+# Setup (repository → Settings → Secrets and variables → Actions):
+#   secret   AUTOMATION_CRON_SECRET  same value as the deployment's env var
+#   variable CRON_BASE_URL           e.g. https://your-app.vercel.app
+# Until CRON_BASE_URL is set, every run skips without doing anything.
+#
+# GitHub may delay scheduled runs at busy times, and pauses schedules on
+# repositories with no activity for 60 days.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: scheduled-jobs
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: Ping cron endpoints
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: ${{ vars.CRON_BASE_URL != '' }}
+    steps:
+      - name: Automations (wait steps, reply windows)
+        env:
+          BASE_URL: ${{ vars.CRON_BASE_URL }}
+          CRON_SECRET: ${{ secrets.AUTOMATION_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --max-time 120 \
+            -H "x-cron-secret: $CRON_SECRET" "${BASE_URL%/}/api/automations/cron"
+
+      - name: Flows (time out abandoned runs)
+        if: ${{ !cancelled() }}
+        env:
+          BASE_URL: ${{ vars.CRON_BASE_URL }}
+          CRON_SECRET: ${{ secrets.AUTOMATION_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --max-time 120 \
+            -H "x-cron-secret: $CRON_SECRET" "${BASE_URL%/}/api/flows/cron"
